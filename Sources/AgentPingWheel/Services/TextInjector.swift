@@ -4,6 +4,24 @@ import Carbon.HIToolbox
 
 @MainActor
 final class TextInjector {
+    private var pendingPasteWorkItem: DispatchWorkItem?
+    private var pendingSendWorkItem: DispatchWorkItem?
+    private var pendingRestoreWorkItem: DispatchWorkItem?
+
+    private var savedOriginalSnapshot: [[(NSPasteboard.PasteboardType, Data)]]?
+    private var savedOriginalString: String?
+    private var activeInjectedChangeCount: Int?
+
+    /// Lightweight text/markup pasteboard types that avoid triggering expensive lazy promises
+    /// (e.g., high-res images or file promises from Figma/Chrome/Preview/Excel) on MainActor.
+    private static let safeSnapshotTypes: [NSPasteboard.PasteboardType] = [
+        .string,
+        .rtf,
+        .html,
+        .URL
+    ]
+    private static let maxSnapshotBytesPerType = 512 * 1024
+
     static func isAccessibilityGranted() -> Bool {
         AXIsProcessTrusted()
     }
@@ -18,66 +36,159 @@ final class TextInjector {
     /// Returns true if injected, false if Accessibility permission is missing (copied to clipboard as fallback).
     func inject(text: String, autoSend: Bool, restoreClipboard: Bool) -> Bool {
         let pasteboard = NSPasteboard.general
-        let originalString = pasteboard.string(forType: .string)
+
+        // Cancel any in-flight paste/send/restore from a previous rapid ping so keystrokes never interleave
+        cancelPendingWorkItems()
+
+        // If our previous injection's text is still sitting on the pasteboard awaiting restore,
+        // preserve the user's true original clipboard snapshot and string instead of overwriting it.
+        let isStillHoldingPreviousInjection = (activeInjectedChangeCount != nil && pasteboard.changeCount == activeInjectedChangeCount)
+
+        let originalString: String?
+        if isStillHoldingPreviousInjection {
+            originalString = savedOriginalString
+        } else {
+            originalString = pasteboard.string(forType: .string)
+            savedOriginalSnapshot = nil
+            savedOriginalString = nil
+            activeInjectedChangeCount = nil
+        }
 
         // Expand {{clipboard}} template variable before overwriting pasteboard
         let finalText = text.replacingOccurrences(of: "{{clipboard}}", with: originalString ?? "")
 
-        // Snapshot previous pasteboard items for clean restoration
-        let savedItems = restoreClipboard ? snapshotPasteboard(pasteboard) : []
+        if restoreClipboard {
+            if !isStillHoldingPreviousInjection {
+                savedOriginalSnapshot = snapshotPasteboard(pasteboard)
+                savedOriginalString = originalString
+            }
+        } else {
+            savedOriginalSnapshot = nil
+            savedOriginalString = nil
+            activeInjectedChangeCount = nil
+        }
 
         pasteboard.clearContents()
         pasteboard.setString(finalText, forType: .string)
         let injectedChangeCount = pasteboard.changeCount
 
         guard TextInjector.isAccessibilityGranted() else {
+            savedOriginalSnapshot = nil
+            savedOriginalString = nil
+            activeInjectedChangeCount = nil
             _ = TextInjector.requestAccessibilityPermission()
             return false
         }
 
-        // Brief delay to ensure non-activating wheel dismisses cleanly before posting keystrokes
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.035) {
-            Self.postKey(keyCode: CGKeyCode(kVK_ANSI_V), flags: .maskCommand)
+        if restoreClipboard {
+            activeInjectedChangeCount = injectedChangeCount
+        }
 
-            if autoSend {
-                DispatchQueue.main.asyncAfter(deadline: .now() + 0.085) {
+        // Comfortable timing for Electron apps (Cursor / VS Code / Antigravity):
+        // 45ms -> ⌘V, +110ms -> Return, +420ms -> restore clipboard
+        let pasteDelay: TimeInterval = 0.045
+        let sendOffset: TimeInterval = 0.110
+        let restoreOffset: TimeInterval = 0.420
+
+        let pasteWork = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.pendingPasteWorkItem = nil
+                Self.postKey(keyCode: CGKeyCode(kVK_ANSI_V), flags: .maskCommand)
+            }
+        }
+        pendingPasteWorkItem = pasteWork
+        DispatchQueue.main.asyncAfter(deadline: .now() + pasteDelay, execute: pasteWork)
+
+        if autoSend {
+            let sendWork = DispatchWorkItem { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.pendingSendWorkItem = nil
                     Self.postKey(keyCode: CGKeyCode(kVK_Return), flags: [])
                 }
             }
+            pendingSendWorkItem = sendWork
+            DispatchQueue.main.asyncAfter(deadline: .now() + pasteDelay + sendOffset, execute: sendWork)
+        }
 
-            if restoreClipboard, !savedItems.isEmpty {
-                let restoreDelay: TimeInterval = autoSend ? 0.36 : 0.28
-                DispatchQueue.main.asyncAfter(deadline: .now() + restoreDelay) {
+        if restoreClipboard, savedOriginalSnapshot?.isEmpty == false {
+            let totalRestoreDelay = pasteDelay + (autoSend ? sendOffset : 0) + restoreOffset
+            let restoreWork = DispatchWorkItem { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.pendingRestoreWorkItem = nil
+                    defer {
+                        self.savedOriginalSnapshot = nil
+                        self.savedOriginalString = nil
+                        self.activeInjectedChangeCount = nil
+                    }
+                    let currentPasteboard = NSPasteboard.general
                     // Only restore if nothing else modified the clipboard in the meantime
-                    if pasteboard.changeCount == injectedChangeCount {
-                        Self.restorePasteboard(pasteboard, items: savedItems)
+                    if currentPasteboard.changeCount == injectedChangeCount,
+                       let originalItems = self.savedOriginalSnapshot,
+                       !originalItems.isEmpty {
+                        Self.restorePasteboard(currentPasteboard, items: originalItems)
                     }
                 }
             }
+            pendingRestoreWorkItem = restoreWork
+            DispatchQueue.main.asyncAfter(deadline: .now() + totalRestoreDelay, execute: restoreWork)
+        } else if restoreClipboard {
+            // Original clipboard had no restorable lightweight items; clear tracking once paste finishes
+            let clearDelay = pasteDelay + (autoSend ? sendOffset : 0) + restoreOffset
+            let clearWork = DispatchWorkItem { [weak self] in
+                MainActor.assumeIsolated {
+                    guard let self else { return }
+                    self.pendingRestoreWorkItem = nil
+                    self.savedOriginalSnapshot = nil
+                    self.savedOriginalString = nil
+                    self.activeInjectedChangeCount = nil
+                }
+            }
+            pendingRestoreWorkItem = clearWork
+            DispatchQueue.main.asyncAfter(deadline: .now() + clearDelay, execute: clearWork)
         }
 
         return true
     }
 
+    private func cancelPendingWorkItems() {
+        pendingPasteWorkItem?.cancel()
+        pendingPasteWorkItem = nil
+        pendingSendWorkItem?.cancel()
+        pendingSendWorkItem = nil
+        pendingRestoreWorkItem?.cancel()
+        pendingRestoreWorkItem = nil
+    }
+
     private nonisolated static func postKey(keyCode: CGKeyCode, flags: CGEventFlags) {
-        guard let source = CGEventSource(stateID: .combinedSessionState) else { return }
+        // Use .privateState + .cgSessionEventTap so physically held hotkey modifiers (e.g. ⌃/⌥)
+        // never leak into synthetic ⌘V or Return events.
+        guard let source = CGEventSource(stateID: .privateState) else { return }
         guard let keyDown = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: true),
               let keyUp = CGEvent(keyboardEventSource: source, virtualKey: keyCode, keyDown: false) else {
             return
         }
         keyDown.flags = flags
         keyUp.flags = flags
-        keyDown.post(tap: .cghidEventTap)
-        keyUp.post(tap: .cghidEventTap)
+        keyDown.post(tap: .cgSessionEventTap)
+        keyUp.post(tap: .cgSessionEventTap)
     }
 
     private func snapshotPasteboard(_ pasteboard: NSPasteboard) -> [[(NSPasteboard.PasteboardType, Data)]] {
         guard let items = pasteboard.pasteboardItems else { return [] }
-        return items.map { item in
-            item.types.compactMap { type in
-                guard let data = item.data(forType: type) else { return nil }
+        return items.compactMap { item in
+            let availableTypes = Set(item.types)
+            let entries: [(NSPasteboard.PasteboardType, Data)] = Self.safeSnapshotTypes.compactMap { type in
+                guard availableTypes.contains(type),
+                      let data = item.data(forType: type),
+                      data.count <= Self.maxSnapshotBytesPerType else {
+                    return nil
+                }
                 return (type, data)
             }
+            return entries.isEmpty ? nil : entries
         }
     }
 

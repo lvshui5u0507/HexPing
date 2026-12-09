@@ -758,6 +758,14 @@ struct SettingsView: View {
             .font(.system(size: 11.5))
             .toggleStyle(.checkbox)
 
+            Toggle("情绪递增", isOn: Binding(
+                get: { store.config.emotionEscalationEnabled },
+                set: { store.setEmotionEscalationEnabled($0) }
+            ))
+            .font(.system(size: 11.5))
+            .toggleStyle(.checkbox)
+            .help("同一窗口短时间内重复触发同方向信号时，语气与反馈自动递增至 ×2 / ×3 MAX")
+
             Spacer()
 
             if accessibilityGranted {

@@ -19,7 +19,6 @@ final class GlobalHotkeyManager {
     private var localInterruptMonitor: Any?
 
     private var cmdPressedAt: TimeInterval? = nil
-    private var cmdPressedKeyCode: UInt16 = 0
     private var cmdInterrupted = false
     private var cmdTriggeredWheel = false
     private var holdWorkItem: DispatchWorkItem?
@@ -68,6 +67,15 @@ final class GlobalHotkeyManager {
         isComboKeyDown = false
         removeCommandMonitors()
         resetCommandState()
+        lastCleanCmdReleaseAt = 0
+    }
+
+    /// Cancels any pending or active gesture cleanly WITHOUT firing `onRelease`
+    /// (e.g., when the user holds ⌘ to drag the floating orb).
+    func cancelActiveGesture() {
+        isComboKeyDown = false
+        resetCommandState()
+        lastCleanCmdReleaseAt = 0
     }
 
     // MARK: - Carbon Key Combo Handler
@@ -82,16 +90,18 @@ final class GlobalHotkeyManager {
             guard let event else { return noErr }
             let kind = GetEventKind(event)
             DispatchQueue.main.async {
-                guard let manager = GlobalHotkeyManager.sharedInstance else { return }
-                if kind == UInt32(kEventHotKeyPressed) {
-                    if !manager.isComboKeyDown {
-                        manager.isComboKeyDown = true
-                        manager.onPress?()
-                    }
-                } else if kind == UInt32(kEventHotKeyReleased) {
-                    if manager.isComboKeyDown {
-                        manager.isComboKeyDown = false
-                        manager.onRelease?(false)
+                MainActor.assumeIsolated {
+                    guard let manager = GlobalHotkeyManager.sharedInstance else { return }
+                    if kind == UInt32(kEventHotKeyPressed) {
+                        if !manager.isComboKeyDown {
+                            manager.isComboKeyDown = true
+                            manager.onPress?()
+                        }
+                    } else if kind == UInt32(kEventHotKeyReleased) {
+                        if manager.isComboKeyDown {
+                            manager.isComboKeyDown = false
+                            manager.onRelease?(false)
+                        }
                     }
                 }
             }
@@ -116,28 +126,60 @@ final class GlobalHotkeyManager {
         globalFlagsMonitor = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
             let code = event.keyCode
             let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
-            Task { @MainActor in
-                self?.handleFlagsChanged(keyCode: code, modifiers: mods)
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self?.handleFlagsChanged(keyCode: code, modifiers: mods)
+                }
+            } else {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        self?.handleFlagsChanged(keyCode: code, modifiers: mods)
+                    }
+                }
             }
         }
         localFlagsMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
             let code = event.keyCode
             let mods = event.modifierFlags.intersection([.command, .option, .control, .shift])
-            Task { @MainActor in
-                self?.handleFlagsChanged(keyCode: code, modifiers: mods)
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self?.handleFlagsChanged(keyCode: code, modifiers: mods)
+                }
+            } else {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        self?.handleFlagsChanged(keyCode: code, modifiers: mods)
+                    }
+                }
             }
             return event
         }
 
         let interruptMask: NSEvent.EventTypeMask = [.keyDown, .leftMouseDown, .rightMouseDown]
         globalInterruptMonitor = NSEvent.addGlobalMonitorForEvents(matching: interruptMask) { [weak self] _ in
-            Task { @MainActor in
-                self?.handleInterrupt()
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self?.handleInterrupt()
+                }
+            } else {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        self?.handleInterrupt()
+                    }
+                }
             }
         }
         localInterruptMonitor = NSEvent.addLocalMonitorForEvents(matching: interruptMask) { [weak self] event in
-            Task { @MainActor in
-                self?.handleInterrupt()
+            if Thread.isMainThread {
+                MainActor.assumeIsolated {
+                    self?.handleInterrupt()
+                }
+            } else {
+                DispatchQueue.main.async {
+                    MainActor.assumeIsolated {
+                        self?.handleInterrupt()
+                    }
+                }
             }
             return event
         }
@@ -159,6 +201,9 @@ final class GlobalHotkeyManager {
     }
 
     private func handleInterrupt() {
+        // Always invalidate pending double-tap chain even if Command is currently up
+        // (prevents `⌘ -> click/type -> ⌘` from false-triggering double-tap).
+        lastCleanCmdReleaseAt = 0
         guard cmdPressedAt != nil else { return }
         cmdInterrupted = true
         holdWorkItem?.cancel()
@@ -177,13 +222,16 @@ final class GlobalHotkeyManager {
         }
 
         if isOnlyCommand && cmdPressedAt == nil {
-            // Command just pressed down alone
+            // Require the flagsChanged event to originate from a Command key itself,
+            // so releasing ⇧/⌥/⌃ from a chord like ⌘⇧P while ⌘ is still down never false-triggers.
+            guard keyCode == UInt16(kVK_Command) || keyCode == UInt16(kVK_RightCommand) else {
+                return
+            }
             if currentBinding.kind == .rightCommand && keyCode != UInt16(kVK_RightCommand) {
                 return
             }
 
             cmdPressedAt = now
-            cmdPressedKeyCode = keyCode
             cmdInterrupted = false
             cmdTriggeredWheel = false
 
@@ -232,9 +280,11 @@ final class GlobalHotkeyManager {
     private func scheduleHoldTrigger(delay: TimeInterval) {
         holdWorkItem?.cancel()
         let work = DispatchWorkItem { [weak self] in
-            guard let self, self.cmdPressedAt != nil, !self.cmdInterrupted, !self.cmdTriggeredWheel else { return }
-            self.cmdTriggeredWheel = true
-            self.onPress?()
+            MainActor.assumeIsolated {
+                guard let self, self.cmdPressedAt != nil, !self.cmdInterrupted, !self.cmdTriggeredWheel else { return }
+                self.cmdTriggeredWheel = true
+                self.onPress?()
+            }
         }
         holdWorkItem = work
         DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)

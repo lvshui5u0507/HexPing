@@ -8,6 +8,7 @@ final class OrbViewModel: ObservableObject {
     @Published var isDraggingOrb: Bool = false
     @Published var isGeneratingAI: Bool = false
     @Published var pulseColor: Color? = nil
+    private var pulseTask: Task<Void, Never>?
 
     var showsMoveIndicator: Bool {
         isDraggingOrb || (isHovered && isMoveModifierHeld)
@@ -18,10 +19,13 @@ final class OrbViewModel: ObservableObject {
     }
 
     func triggerPulse(color: Color) {
+        pulseTask?.cancel()
         pulseColor = color
-        Task { @MainActor in
+        pulseTask = Task { @MainActor [weak self] in
             try? await Task.sleep(for: .milliseconds(380))
-            self.pulseColor = nil
+            guard !Task.isCancelled else { return }
+            self?.pulseColor = nil
+            self?.pulseTask = nil
         }
     }
 }
@@ -87,13 +91,17 @@ struct FloatingOrbView: View {
                     .frame(width: 50, height: 50)
                     .rotationEffect(.degrees(spinDegrees))
                     .onAppear {
-                        spinDegrees = 0
+                        withTransaction(Transaction(animation: nil)) {
+                            spinDegrees = 0
+                        }
                         withAnimation(.linear(duration: 0.9).repeatForever(autoreverses: false)) {
                             spinDegrees = 360
                         }
                     }
                     .onDisappear {
-                        spinDegrees = 0
+                        withTransaction(Transaction(animation: nil)) {
+                            spinDegrees = 0
+                        }
                     }
             }
 

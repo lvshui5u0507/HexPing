@@ -37,12 +37,20 @@ final class AIClient: Sendable {
         signalLabel: String,
         signalIntent: String,
         context: CapturedContext,
-        config: AIConfig
+        config: AIConfig,
+        escalationLevel: Int = 1,
+        escalationDirective: String? = nil,
+        signalIcon: String? = nil
     ) async throws -> String {
+        let attachedScreenshot: Data? = config.includeWindowScreenshot ? context.screenshotJPEGData : nil
         let userText = buildUserPrompt(
             signalLabel: signalLabel,
             signalIntent: signalIntent,
-            context: context
+            context: context,
+            hasAttachedScreenshot: attachedScreenshot != nil,
+            escalationLevel: escalationLevel,
+            escalationDirective: escalationDirective,
+            signalIcon: signalIcon
         )
 
         let rawReply: String
@@ -51,14 +59,14 @@ final class AIClient: Sendable {
             rawReply = try await callOpenAICompatible(
                 systemPrompt: config.effectiveSystemPrompt,
                 userText: userText,
-                jpegData: config.includeWindowScreenshot ? context.screenshotJPEGData : nil,
+                jpegData: attachedScreenshot,
                 config: config
             )
         case .gemini:
             rawReply = try await callGeminiNative(
                 systemPrompt: config.effectiveSystemPrompt,
                 userText: userText,
-                jpegData: config.includeWindowScreenshot ? context.screenshotJPEGData : nil,
+                jpegData: attachedScreenshot,
                 config: config
             )
         }
@@ -106,11 +114,12 @@ final class AIClient: Sendable {
             throw AIClientError.missingAPIKey
         }
 
+        let normalizedBase = trimmedBase.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let endpointString: String
-        if trimmedBase.hasSuffix("/chat/completions") {
-            endpointString = trimmedBase
+        if normalizedBase.hasSuffix("/chat/completions") {
+            endpointString = normalizedBase
         } else {
-            endpointString = trimmedBase.trimmingCharacters(in: CharacterSet(charactersIn: "/")) + "/chat/completions"
+            endpointString = normalizedBase + "/chat/completions"
         }
 
         guard let url = URL(string: endpointString) else {
@@ -136,11 +145,12 @@ final class AIClient: Sendable {
 
         let modelName = config.model.trimmingCharacters(in: .whitespacesAndNewlines)
         let lowerModel = modelName.lowercased()
-        let usesModernCompletionTokens = lowerModel.hasPrefix("gpt-6")
-            || lowerModel.hasPrefix("gpt-5")
-            || lowerModel.hasPrefix("o1")
-            || lowerModel.hasPrefix("o3")
-            || lowerModel.hasPrefix("o4")
+        let effectiveModel = lowerModel.split(separator: "/").last ?? Substring(lowerModel)
+        let usesModernCompletionTokens = effectiveModel.hasPrefix("gpt-6")
+            || effectiveModel.hasPrefix("gpt-5")
+            || effectiveModel.hasPrefix("o1")
+            || effectiveModel.hasPrefix("o3")
+            || effectiveModel.hasPrefix("o4")
 
         var payload: [String: Any] = [
             "model": modelName,
@@ -285,26 +295,53 @@ final class AIClient: Sendable {
     private func buildUserPrompt(
         signalLabel: String,
         signalIntent: String,
-        context: CapturedContext
+        context: CapturedContext,
+        hasAttachedScreenshot: Bool,
+        escalationLevel: Int,
+        escalationDirective: String?,
+        signalIcon: String?
     ) -> String {
         var lines: [String] = []
         lines.append("用户触发的信号标签：\(signalLabel)")
         lines.append("用户信号意图 / 解读指令：\(signalIntent)")
+        if let icon = signalIcon?.trimmingCharacters(in: .whitespacesAndNewlines), !icon.isEmpty {
+            lines.append("信号图标基础含义（意图不明确时的兜底依据）：\(EmotionTracker.baseMeaning(forIcon: icon))")
+        }
+        if escalationLevel > 1 {
+            let levelDesc = escalationLevel >= 3
+                ? "Lv.3 MAX（连续第 3 次及以上触发同一信号，情绪与紧迫度拉满）"
+                : "Lv.2（连续第 2 次触发同一信号，语气明确升级）"
+            lines.append("【情绪递增等级】：\(levelDesc)")
+            if let directive = escalationDirective?.trimmingCharacters(in: .whitespacesAndNewlines), !directive.isEmpty {
+                lines.append("【升级语气要求（必须鲜明体现）】：\(directive)")
+            }
+        }
         lines.append("")
         lines.append("=== 当前采集到的上下文 ===")
         lines.append(context.formattedTextBlock())
-        if context.screenshotJPEGData != nil {
+        if hasAttachedScreenshot {
             lines.append("\n（已附带当前前台窗口「\(context.appName)」的实时截图，请以截图里当前正在查看的对话、代码和报错为最高优先级依据来生成指令。）")
         }
-        lines.append("\n请直接输出最终要填入「\(context.appName)」对话框的那一句命令：")
+        lines.append("\n请模仿用户的历史表达口吻，直接输出最终要填入「\(context.appName)」对话框的那一句命令（若当前上下文不足以判断具体切入点，请直接按信号图标基础含义兜底，切勿编造细节）：")
         return lines.joined(separator: "\n")
     }
 
     private func cleanModelOutput(_ raw: String) -> String {
         var text = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        // Strip accidental surrounding markdown quotes or paired quotes
-        if (text.hasPrefix("“") && text.hasSuffix("”")) || (text.hasPrefix("\"") && text.hasSuffix("\"")) {
-            text = String(text.dropFirst().dropLast()).trimmingCharacters(in: .whitespacesAndNewlines)
+        // Strip accidental surrounding paired quotes only when there are no interior quotes of the same kind,
+        // so strings like `"foo" 和 "bar"` or `“甲”和“乙”` are never corrupted.
+        if text.count >= 2 {
+            if text.hasPrefix("\"") && text.hasSuffix("\"") {
+                let inner = text.dropFirst().dropLast()
+                if !inner.contains("\"") {
+                    text = String(inner).trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+            } else if text.hasPrefix("“") && text.hasSuffix("”") {
+                let inner = text.dropFirst().dropLast()
+                if !inner.contains("“") && !inner.contains("”") {
+                    text = String(inner).trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+            }
         }
         return text
     }

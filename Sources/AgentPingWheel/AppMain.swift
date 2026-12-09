@@ -26,6 +26,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let aiClient = AIClient()
     private let soundPlayer = PingSoundPlayer()
     private let hotkeyManager = GlobalHotkeyManager()
+    private let emotionTracker = EmotionTracker(cooldown: 300)
 
     private var orbController: OrbController!
     private var wheelController: WheelController!
@@ -78,6 +79,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         orbController.onQuit = {
             NSApp.terminate(nil)
         }
+        orbController.onBeginMoveOrb = { [weak self] in
+            guard let self else { return }
+            self.hotkeyManager.cancelActiveGesture()
+            if self.wheelController.isShowing {
+                self.wheelController.hide()
+            }
+        }
 
         orbController.onBeginWheelDrag = { [weak self] orbCenter in
             guard let self else { return }
@@ -93,7 +101,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.wheelController.hide()
                 return
             }
-            self.wheelController.show(at: orbCenter, slots: self.configStore.config.slots, sticky: false)
+            let identity = ContextCollector.currentWindowIdentity()
+            let previewLevels = self.emotionTracker.previewLevels(
+                windowKey: identity.windowKey,
+                enabled: self.configStore.config.emotionEscalationEnabled
+            )
+            self.wheelController.show(
+                at: orbCenter,
+                slots: self.configStore.config.slots,
+                sticky: false,
+                previewLevels: previewLevels,
+                isPreview: false
+            )
         }
 
         orbController.onUpdateWheelDrag = { [weak self] screenPoint in
@@ -103,7 +122,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         orbController.onEndWheelDrag = { [weak self] isTap in
             guard let self else { return }
             guard self.wheelController.isShowing else { return }
-            if isTap {
+            if isTap && self.wheelController.viewModel.hoveredDirection == nil {
                 self.wheelController.enterStickyMode()
             } else {
                 _ = self.wheelController.finishAndTrigger()
@@ -115,8 +134,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.soundPlayer.playSectorTick()
         }
 
-        wheelController.onSelectDirection = { [weak self] direction in
-            self?.handleDirectionTriggered(direction)
+        wheelController.onSelectDirection = { [weak self] direction, isPreview in
+            self?.handleDirectionTriggered(direction, isPreview: isPreview)
         }
 
         wheelController.onDismiss = { [weak self] in
@@ -128,8 +147,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hotkeyManager.onPress = { [weak self] in
             guard let self else { return }
             let cursor = NSEvent.mouseLocation
+            let identity = ContextCollector.currentWindowIdentity()
+            let previewLevels = self.emotionTracker.previewLevels(
+                windowKey: identity.windowKey,
+                enabled: self.configStore.config.emotionEscalationEnabled
+            )
             self.orbController.setWheelActive(true)
-            self.wheelController.show(at: cursor, slots: self.configStore.config.slots, sticky: false)
+            self.wheelController.show(
+                at: cursor,
+                slots: self.configStore.config.slots,
+                sticky: false,
+                previewLevels: previewLevels,
+                isPreview: false
+            )
         }
 
         hotkeyManager.onRelease = { [weak self] keepStickyIfDeadzone in
@@ -146,29 +176,60 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         hotkeyManager.register(configStore.config.hotkeyBinding)
     }
 
-    private func handleDirectionTriggered(_ direction: WheelDirection) {
+    private func handleDirectionTriggered(_ direction: WheelDirection, isPreview: Bool) {
         let slot = configStore.slot(for: direction)
 
         if slot.isEmpty {
-            openSettings(tab: .slots, selecting: direction)
+            if isPreview {
+                showPill("预览：空位 \(direction.slotIndex)", accentHex: slot.colorHex, duration: 1.4)
+            } else {
+                openSettings(tab: .slots, selecting: direction)
+            }
             return
         }
 
+        if isPreview {
+            wheelController.hideWithBurst(slot: slot, level: 1)
+            if configStore.config.soundEnabled {
+                soundPlayer.playPing(for: direction, iconName: slot.icon, escalationLevel: 1)
+            }
+            orbController.pulse(color: Color(hex: slot.colorHex))
+            NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
+            showPill("预览：\(slot.displayTitle)", accentHex: slot.colorHex, duration: 1.5)
+            return
+        }
+
+        let identity = ContextCollector.currentWindowIdentity()
+        let level = emotionTracker.recordTrigger(
+            direction: direction,
+            windowKey: identity.windowKey,
+            enabled: configStore.config.emotionEscalationEnabled
+        )
+        let directive = EmotionTracker.escalationDirective(forIcon: slot.icon, level: level)
+
+        wheelController.hideWithBurst(slot: slot, level: level)
+
         if configStore.config.soundEnabled {
-            soundPlayer.playPing(for: direction, iconName: slot.icon)
+            soundPlayer.playPing(for: direction, iconName: slot.icon, escalationLevel: level)
         }
 
         switch slot.mode {
         case .staticCommand:
-            executeStaticSlot(slot)
+            executeStaticSlot(slot, identity: identity, escalationLevel: level)
         case .aiContext:
-            executeAISlot(slot)
+            executeAISlot(slot, identity: identity, escalationLevel: level, escalationDirective: directive)
         }
     }
 
-    private func executeStaticSlot(_ slot: CommandSlot) {
+    private func executeStaticSlot(
+        _ slot: CommandSlot,
+        identity: (appName: String, bundleID: String, windowTitle: String?, windowKey: String),
+        escalationLevel: Int
+    ) {
         let start = CFAbsoluteTimeGetCurrent()
-        let frontApp = NSWorkspace.shared.frontmostApplication?.localizedName ?? "Unknown"
+        let frontApp = identity.appName.isEmpty
+            ? (NSWorkspace.shared.frontmostApplication?.localizedName ?? "Unknown")
+            : identity.appName
 
         orbController.pulse(color: Color(hex: slot.colorHex))
         NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
@@ -190,7 +251,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 slotColorHex: slot.colorHex,
                 slotMode: .staticCommand,
                 targetAppName: frontApp,
-                windowTitle: nil,
+                windowTitle: identity.windowTitle,
                 modelName: nil,
                 durationMs: elapsedMs,
                 succeeded: true,
@@ -200,18 +261,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 context: .empty,
                 signalPrompt: slot.prompt,
                 generatedResult: slot.prompt,
-                rating: nil
+                rating: nil,
+                escalationLevel: escalationLevel
             )
         )
 
+        let badge = escalationLevel >= 2 ? " \(EmotionTracker.badgeText(for: escalationLevel))" : ""
         if injected {
-            showPill("\(slot.displayTitle) · \(slot.autoSend ? "已发送" : "已填入")", accentHex: slot.colorHex, duration: 1.5)
+            showPill("\(slot.displayTitle)\(badge) · \(slot.autoSend ? "已发送" : "已填入")", accentHex: slot.colorHex, duration: 1.5)
         } else {
             showPill("已复制（需辅助功能权限）", accentHex: "#F0B232", duration: 2.5)
         }
     }
 
-    private func executeAISlot(_ slot: CommandSlot) {
+    private func executeAISlot(
+        _ slot: CommandSlot,
+        identity: (appName: String, bundleID: String, windowTitle: String?, windowKey: String),
+        escalationLevel: Int,
+        escalationDirective: String?
+    ) {
         activeAITask?.cancel()
         orbController.setGeneratingAI(true)
         NSHapticFeedbackManager.defaultPerformer.perform(.alignment, performanceTime: .now)
@@ -219,8 +287,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let start = CFAbsoluteTimeGetCurrent()
         let aiConfig = configStore.config.ai
         let restoreClipboard = configStore.config.restoreClipboard
+        let targetBundleID = identity.bundleID
+        let badge = escalationLevel >= 2 ? " \(EmotionTracker.badgeText(for: escalationLevel))" : ""
 
-        showPill("\(slot.displayTitle) · 思考中...", accentHex: slot.colorHex, isLoading: true, duration: 20.0)
+        showPill("\(slot.displayTitle)\(badge) · 思考中...", accentHex: slot.colorHex, isLoading: true, duration: 20.0)
 
         activeAITask = Task { [weak self] in
             guard let self else { return }
@@ -232,7 +302,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     signalLabel: slot.displayTitle,
                     signalIntent: slot.prompt,
                     context: context,
-                    config: aiConfig
+                    config: aiConfig,
+                    escalationLevel: escalationLevel,
+                    escalationDirective: escalationDirective,
+                    signalIcon: slot.icon
                 )
                 guard !Task.isCancelled else { return }
 
@@ -242,11 +315,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self.orbController.pulse(color: Color(hex: slot.colorHex))
                 NSHapticFeedbackManager.defaultPerformer.perform(.generic, performanceTime: .now)
 
-                let injected = self.textInjector.inject(
-                    text: generated,
-                    autoSend: slot.autoSend,
-                    restoreClipboard: restoreClipboard
-                )
+                let currentBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
+                let switchedApp = !targetBundleID.isEmpty && currentBundleID != targetBundleID
+                let injected: Bool
+                if switchedApp {
+                    let pb = NSPasteboard.general
+                    pb.clearContents()
+                    pb.setString(generated, forType: .string)
+                    injected = false
+                } else {
+                    injected = self.textInjector.inject(
+                        text: generated,
+                        autoSend: slot.autoSend,
+                        restoreClipboard: restoreClipboard
+                    )
+                }
 
                 self.logStore.append(
                     record: ExecutionRecord(
@@ -268,14 +351,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         context: context.toSnapshot(),
                         signalPrompt: slot.prompt,
                         generatedResult: generated,
-                        rating: nil
+                        rating: nil,
+                        escalationLevel: escalationLevel
                     ),
                     screenshotData: context.screenshotJPEGData
                 )
 
-                if injected {
+                if switchedApp {
+                    self.showPill("已切窗 · 指令已复制到剪贴板", accentHex: "#F0B232", duration: 2.6)
+                } else if injected {
                     self.showPill(
-                        "\(slot.displayTitle) · \(slot.autoSend ? "已发送" : "已填入")",
+                        "\(slot.displayTitle)\(badge) · \(slot.autoSend ? "已发送" : "已填入")",
                         accentHex: slot.colorHex,
                         duration: 1.6
                     )
@@ -307,7 +393,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         context: context.toSnapshot(),
                         signalPrompt: slot.prompt,
                         generatedResult: "",
-                        rating: nil
+                        rating: nil,
+                        escalationLevel: escalationLevel
                     ),
                     screenshotData: context.screenshotJPEGData
                 )
@@ -473,7 +560,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             onPreviewWheel: { [weak self] in
                 guard let self else { return }
                 let center = NSEvent.mouseLocation
-                self.wheelController.show(at: center, slots: self.configStore.config.slots, sticky: true)
+                self.wheelController.show(
+                    at: center,
+                    slots: self.configStore.config.slots,
+                    sticky: true,
+                    previewLevels: [:],
+                    isPreview: true
+                )
             }
         )
 
@@ -502,9 +595,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func showPill(_ message: String, accentHex: String = "#0AC8B9", isLoading: Bool = false, duration: TimeInterval = 1.8) {
         toastHideWorkItem?.cancel()
 
-        let pillWidth: CGFloat = 260
+        let pillWidth: CGFloat = 280
         let pillHeight: CGFloat = 36
-        let screen = NSScreen.main ?? NSScreen.screens.first
+        let screen = NSScreen.nearest(to: NSEvent.mouseLocation) ?? NSScreen.main ?? NSScreen.screens.first
         let visible = screen?.visibleFrame ?? NSRect(x: 0, y: 0, width: 1200, height: 800)
         let origin = CGPoint(
             x: visible.midX - pillWidth / 2,

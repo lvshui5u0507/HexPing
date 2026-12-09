@@ -265,6 +265,10 @@ struct StatsView: View {
                     .foregroundStyle(HextechTheme.goldLight)
                     .lineLimit(1)
 
+                if rec.escalationLevel >= 2 {
+                    EscalationLevelPill(level: rec.escalationLevel, compact: true)
+                }
+
                 Text("· \(rec.targetAppName)")
                     .font(.system(size: 10.5))
                     .foregroundStyle(HextechTheme.mutedText)
@@ -361,10 +365,36 @@ struct StatsView: View {
         return "\(ms)ms"
     }
 
-    private func formatTime(_ date: Date) -> String {
+    @MainActor
+    private static let timeFormatter: DateFormatter = {
         let fmt = DateFormatter()
         fmt.dateFormat = "HH:mm:ss"
-        return fmt.string(from: date)
+        return fmt
+    }()
+
+    private func formatTime(_ date: Date) -> String {
+        StatsView.timeFormatter.string(from: date)
+    }
+}
+
+private struct EscalationLevelPill: View {
+    let level: Int
+    var compact: Bool = false
+
+    var body: some View {
+        let isMax = level >= 3
+        let tint: Color = isMax ? Color(hex: "#FF4D4F") : Color(hex: "#F59E0B")
+        Text(isMax ? "Lv.3" : "Lv.2")
+            .font(.system(size: compact ? 9 : 10, weight: .bold, design: .monospaced))
+            .padding(.horizontal, compact ? 4.5 : 6)
+            .padding(.vertical, compact ? 1 : 2)
+            .background(tint.opacity(0.20))
+            .foregroundStyle(isMax ? Color(hex: "#FF7875") : Color(hex: "#FBBF24"))
+            .overlay(
+                RoundedRectangle(cornerRadius: 4)
+                    .stroke(tint.opacity(0.55), lineWidth: 0.8)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 4))
     }
 }
 
@@ -380,6 +410,7 @@ private struct RecordDetailView: View {
     @State private var showSelectedText = false
     @State private var showSignalPrompt = false
     @State private var copiedFeedback = false
+    @State private var loadedScreenshot: NSImage? = nil
 
     var body: some View {
         let accent = Color(hex: record.slotColorHex)
@@ -395,6 +426,9 @@ private struct RecordDetailView: View {
                             Text("\(record.slotLabel)（\(record.direction.chineseName)）")
                                 .font(.system(size: 14, weight: .bold, design: .rounded))
                                 .foregroundStyle(HextechTheme.goldLight)
+                            if record.escalationLevel >= 2 {
+                                EscalationLevelPill(level: record.escalationLevel)
+                            }
                             Text(record.slotMode == .aiContext ? (record.modelName ?? "AI") : "固定命令")
                                 .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                                 .padding(.horizontal, 6)
@@ -487,8 +521,8 @@ private struct RecordDetailView: View {
                             )
                         }
 
-                        // Screenshot visual preview
-                        if let url = screenshotURL, let nsImage = NSImage(contentsOf: url) {
+                        // Screenshot visual preview (loaded asynchronously & cached in @State)
+                        if let url = screenshotURL, let nsImage = loadedScreenshot {
                             VStack(alignment: .leading, spacing: 5) {
                                 HStack {
                                     Text("喂给 AI 的前台窗口截图")
@@ -549,6 +583,17 @@ private struct RecordDetailView: View {
                 }
             }
             .padding(16)
+        }
+        .task(id: screenshotURL) {
+            guard let url = screenshotURL else {
+                loadedScreenshot = nil
+                return
+            }
+            let data = await Task.detached(priority: .userInitiated) {
+                try? Data(contentsOf: url)
+            }.value
+            guard !Task.isCancelled else { return }
+            loadedScreenshot = data.flatMap { NSImage(data: $0) }
         }
     }
 

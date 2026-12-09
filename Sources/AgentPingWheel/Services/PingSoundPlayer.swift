@@ -7,6 +7,7 @@ import Foundation
 final class PingSoundPlayer {
     private var cache: [String: Data] = [:]
     private var activeSounds: [NSSound] = []
+    private var pendingEchoWorkItems: [DispatchWorkItem] = []
 
     init() {
         // Preload bundled WAVs for zero-latency playback
@@ -17,7 +18,7 @@ final class PingSoundPlayer {
         }
     }
 
-    func playPing(for direction: WheelDirection, iconName: String) {
+    func playPing(for direction: WheelDirection, iconName: String, escalationLevel: Int = 1) {
         let key: String
         switch iconName {
         case LoLIconID.missing: key = "missing"
@@ -33,7 +34,42 @@ final class PingSoundPlayer {
             }
         }
 
-        play(key: key, volume: 0.60)
+        // Cancel any pending echoes from a previous ping before starting a new burst
+        cancelPendingEchoes()
+
+        // Polyphonic overlapping rapid-fire cascades matching LoL Smart Ping barrages
+        switch escalationLevel {
+        case 3...:
+            // Lv.3 MAX: 4-shot rapid-fire overlapping barrage
+            play(key: key, volume: 0.78)
+            scheduleEcho(key: key, delay: 0.085, volume: 0.70)
+            scheduleEcho(key: key, delay: 0.165, volume: 0.64)
+            scheduleEcho(key: key, delay: 0.250, volume: 0.55)
+        case 2:
+            // Lv.2: 2 rich overlapping pings
+            play(key: key, volume: 0.70)
+            scheduleEcho(key: key, delay: 0.125, volume: 0.62)
+        default:
+            // Lv.1: single crisp ping
+            play(key: key, volume: 0.58)
+        }
+    }
+
+    private func cancelPendingEchoes() {
+        for item in pendingEchoWorkItems {
+            item.cancel()
+        }
+        pendingEchoWorkItems.removeAll()
+    }
+
+    private func scheduleEcho(key: String, delay: TimeInterval, volume: Float) {
+        let work = DispatchWorkItem { [weak self] in
+            MainActor.assumeIsolated {
+                self?.play(key: key, volume: volume)
+            }
+        }
+        pendingEchoWorkItems.append(work)
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: work)
     }
 
     func playSectorTick() {

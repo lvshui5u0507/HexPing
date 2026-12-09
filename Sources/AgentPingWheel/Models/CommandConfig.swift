@@ -379,16 +379,65 @@ struct AIConfig: Codable, Equatable, Sendable {
     var includeSelectedText: Bool
     var customSystemPrompt: String
 
+    enum CodingKeys: String, CodingKey {
+        case provider
+        case baseURL
+        case apiKey
+        case model
+        case includeWindowScreenshot
+        case includeWindowText
+        case includeLocalTranscript
+        case includeSelectedText
+        case customSystemPrompt
+    }
+
+    init(
+        provider: AIProviderKind,
+        baseURL: String,
+        apiKey: String,
+        model: String,
+        includeWindowScreenshot: Bool,
+        includeWindowText: Bool,
+        includeLocalTranscript: Bool,
+        includeSelectedText: Bool,
+        customSystemPrompt: String
+    ) {
+        self.provider = provider
+        self.baseURL = baseURL
+        self.apiKey = apiKey
+        self.model = model
+        self.includeWindowScreenshot = includeWindowScreenshot
+        self.includeWindowText = includeWindowText
+        self.includeLocalTranscript = includeLocalTranscript
+        self.includeSelectedText = includeSelectedText
+        self.customSystemPrompt = customSystemPrompt
+    }
+
+    // Backward-compatible decoding so partial or older "ai" JSON objects never reset the user's config
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        let defaults = Self.default()
+        self.provider = try container.decodeIfPresent(AIProviderKind.self, forKey: .provider) ?? defaults.provider
+        self.baseURL = try container.decodeIfPresent(String.self, forKey: .baseURL) ?? defaults.baseURL
+        self.apiKey = try container.decodeIfPresent(String.self, forKey: .apiKey) ?? defaults.apiKey
+        self.model = try container.decodeIfPresent(String.self, forKey: .model) ?? defaults.model
+        self.includeWindowScreenshot = try container.decodeIfPresent(Bool.self, forKey: .includeWindowScreenshot) ?? defaults.includeWindowScreenshot
+        self.includeWindowText = try container.decodeIfPresent(Bool.self, forKey: .includeWindowText) ?? defaults.includeWindowText
+        self.includeLocalTranscript = try container.decodeIfPresent(Bool.self, forKey: .includeLocalTranscript) ?? defaults.includeLocalTranscript
+        self.includeSelectedText = try container.decodeIfPresent(Bool.self, forKey: .includeSelectedText) ?? defaults.includeSelectedText
+        self.customSystemPrompt = try container.decodeIfPresent(String.self, forKey: .customSystemPrompt) ?? defaults.customSystemPrompt
+    }
+
     static let defaultSystemPrompt = """
 你是用户的“LOL 信号轮盘 → Agent 快捷指令翻译官”。
-用户正在和 AI Agent 对话或查看代码/页面时，随手发出了一个抽象快捷信号（例如一个“?”表示疑惑质疑，或“继续”“暂停”“解释”等）。
-请结合附带的当前上下文（窗口截图、最近会话文本、选中内容、应用名），精准理解用户此刻在看什么、疑惑什么，然后**直接生成一句自然、具体、第一人称的中文指令**，用来粘贴到用户的 Agent 对话框中发送给 Agent。
+用户正在和 AI Agent 对话或查看代码/页面时，随手发出了一个抽象快捷信号（例如一个“?”表示疑惑质疑，“!”表示危险叫停，“↗”表示继续推进，“⚑”表示请求协助）。
+请结合附带的当前上下文（全量低噪会话骨架、用户历史真实表达样本、最近 1~2 轮详细上下文、窗口截图、选中文本、应用名），直接生成一句自然、具体、第一人称的指令，用来填入用户的 Agent 对话框。
 
 严格规则：
-1. 只输出最终要发给 Agent 的那一句话/一小段指令本身，绝不要输出任何解释、前缀（如“好的，你可以这样问：”）或引号包裹。
-2. 必须紧扣当前上下文里的具体细节（例如具体提到的文件名、函数、报错、方案或 Agent 刚回复的观点），不要说空话套话。
-3. 保持简洁直接（通常 1~3 句话），像开发者在对话框里自然追问一样。
-4. 如果上下文信息很少，就基于信号意图生成一句最得体通用的短指令。
+1. 只输出最终要填入 Agent 对话框的那一句/一小段指令本身，绝不输出任何前缀、解释或多余引号。
+2. 深度模仿用户本人的语气风格：参考「用户历史真实表达样本」和全量用户原话里的语言习惯（口语化程度、句子长短、直接/简练风格、标点与中英混用偏好），听起来必须像用户亲手敲的，严禁官腔、客套或 AI 味（「综上所述」「请问能否」「感谢协助」等）。
+3. 全局骨架 + 最近焦点结合：先借历史骨架理解整体目标，再紧扣最近 1~2 轮对话和当前窗口截图里的具体代码/报错/观点发问或指挥。
+4. 意图不明确时按图标基础含义兜底：如果上下文信息不足、话题刚切换或无法确切判断用户的具体切入点，绝不要胡编上下文里不存在的文件名或细节，直接以「信号图标基础含义」兜底，用用户的口吻生成一句自然简短的指令。
 """
 
     static func `default`() -> AIConfig {
@@ -418,6 +467,7 @@ struct AppConfig: Codable, Equatable, Sendable {
     var orbY: Double?
     var restoreClipboard: Bool
     var soundEnabled: Bool
+    var emotionEscalationEnabled: Bool
     var ai: AIConfig
 
     enum CodingKeys: String, CodingKey {
@@ -428,6 +478,7 @@ struct AppConfig: Codable, Equatable, Sendable {
         case orbY
         case restoreClipboard
         case soundEnabled
+        case emotionEscalationEnabled
         case ai
     }
 
@@ -438,6 +489,7 @@ struct AppConfig: Codable, Equatable, Sendable {
         orbY: Double?,
         restoreClipboard: Bool,
         soundEnabled: Bool = true,
+        emotionEscalationEnabled: Bool = true,
         ai: AIConfig = .default()
     ) {
         self.slots = slots
@@ -446,6 +498,7 @@ struct AppConfig: Codable, Equatable, Sendable {
         self.orbY = orbY
         self.restoreClipboard = restoreClipboard
         self.soundEnabled = soundEnabled
+        self.emotionEscalationEnabled = emotionEscalationEnabled
         self.ai = ai
     }
 
@@ -464,6 +517,7 @@ struct AppConfig: Codable, Equatable, Sendable {
         self.orbY = try container.decodeIfPresent(Double.self, forKey: .orbY)
         self.restoreClipboard = try container.decodeIfPresent(Bool.self, forKey: .restoreClipboard) ?? true
         self.soundEnabled = try container.decodeIfPresent(Bool.self, forKey: .soundEnabled) ?? true
+        self.emotionEscalationEnabled = try container.decodeIfPresent(Bool.self, forKey: .emotionEscalationEnabled) ?? true
         self.ai = try container.decodeIfPresent(AIConfig.self, forKey: .ai) ?? .default()
     }
 
@@ -475,6 +529,7 @@ struct AppConfig: Codable, Equatable, Sendable {
         try container.encodeIfPresent(orbY, forKey: .orbY)
         try container.encode(restoreClipboard, forKey: .restoreClipboard)
         try container.encode(soundEnabled, forKey: .soundEnabled)
+        try container.encode(emotionEscalationEnabled, forKey: .emotionEscalationEnabled)
         try container.encode(ai, forKey: .ai)
     }
 
@@ -486,6 +541,7 @@ struct AppConfig: Codable, Equatable, Sendable {
             orbY: nil,
             restoreClipboard: true,
             soundEnabled: true,
+            emotionEscalationEnabled: true,
             ai: .default()
         )
     }
@@ -644,6 +700,11 @@ final class ConfigStore: ObservableObject {
 
     func setSoundEnabled(_ enabled: Bool) {
         config.soundEnabled = enabled
+        save()
+    }
+
+    func setEmotionEscalationEnabled(_ enabled: Bool) {
+        config.emotionEscalationEnabled = enabled
         save()
     }
 

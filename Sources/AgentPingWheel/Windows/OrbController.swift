@@ -1,6 +1,31 @@
 import AppKit
 import SwiftUI
 
+extension NSScreen {
+    /// Returns the screen containing `point` (inclusive of maxX/maxY edge pixels), or the nearest connected display.
+    static func nearest(to point: CGPoint) -> NSScreen? {
+        let screens = NSScreen.screens
+        guard !screens.isEmpty else { return NSScreen.main }
+        if let exact = screens.first(where: { screen in
+            let f = screen.frame
+            return point.x >= f.minX && point.x <= f.maxX && point.y >= f.minY && point.y <= f.maxY
+        }) {
+            return exact
+        }
+        return screens.min { a, b in
+            squaredDistance(from: point, to: a.frame) < squaredDistance(from: point, to: b.frame)
+        } ?? NSScreen.main
+    }
+
+    private static func squaredDistance(from point: CGPoint, to rect: CGRect) -> CGFloat {
+        let clampedX = min(max(point.x, rect.minX), rect.maxX)
+        let clampedY = min(max(point.y, rect.minY), rect.maxY)
+        let dx = point.x - clampedX
+        let dy = point.y - clampedY
+        return dx * dx + dy * dy
+    }
+}
+
 @MainActor
 final class OrbController {
     private let panel: NonActivatingPanel
@@ -9,6 +34,9 @@ final class OrbController {
 
     private var flagsMonitor: Any?
     private var localFlagsMonitor: Any?
+    private var screenObserver: NSObjectProtocol?
+    private var resignObserver: NSObjectProtocol?
+    private var spaceObserver: NSObjectProtocol?
     private var isPanelMovingOrb = false
     private var panelMoveStartMouse: CGPoint = .zero
     private var panelMoveStartOrigin: CGPoint = .zero
@@ -19,6 +47,7 @@ final class OrbController {
     var onToggleVisibility: (() -> Void)?
     var onQuit: (() -> Void)?
     var onPositionChanged: ((CGPoint) -> Void)?
+    var onBeginMoveOrb: (() -> Void)?
 
     // Wheel interaction hooks
     var onBeginWheelDrag: ((CGPoint) -> Void)?
@@ -26,7 +55,8 @@ final class OrbController {
     var onEndWheelDrag: ((Bool) -> Void)? // isTap
 
     init(initialOrigin: CGPoint?) {
-        let origin = initialOrigin ?? OrbController.defaultOrigin(size: 64)
+        let rawOrigin = initialOrigin ?? OrbController.defaultOrigin(size: 64)
+        let origin = OrbController.clampOriginToScreen(rawOrigin, size: 64)
         self.panel = NonActivatingPanel(contentRect: NSRect(origin: origin, size: CGSize(width: 64, height: 64)))
 
         let container = OrbInteractionView(frame: NSRect(x: 0, y: 0, width: 64, height: 64))
@@ -37,12 +67,6 @@ final class OrbController {
 
         container.onHoverChanged = { [weak self] hovering in
             self?.viewModel.isHovered = hovering
-        }
-        container.onMoveOrb = { [weak self] newOrigin in
-            guard let self else { return }
-            let clamped = self.clampOriginToScreen(newOrigin)
-            self.panel.setFrameOrigin(clamped)
-            self.onPositionChanged?(clamped)
         }
         container.onWheelDown = { [weak self] in
             guard let self else { return }
@@ -65,38 +89,45 @@ final class OrbController {
             self?.handlePanelEvent(event) ?? false
         }
         installModifierMonitors()
+        installSystemObservers()
     }
 
     /// Intercepts ⌘/⌥ + drag before NSWindow's background-window handler can swallow ⌘+leftMouseDown.
     private func handlePanelEvent(_ event: NSEvent) -> Bool {
         switch event.type {
         case .leftMouseDown:
+            // Recover cleanly if a previous drag lost its .leftMouseUp (e.g., Spaces switch)
+            if isPanelMovingOrb {
+                finishOrbMove(snap: false)
+            }
             let flags = event.modifierFlags
             if flags.contains(.command) || flags.contains(.option) {
                 isPanelMovingOrb = true
                 panelMoveStartMouse = NSEvent.mouseLocation
                 panelMoveStartOrigin = panel.frame.origin
                 viewModel.isDraggingOrb = true
+                onBeginMoveOrb?()
                 return true
             }
             return false
 
         case .leftMouseDragged:
             guard isPanelMovingOrb else { return false }
+            if (NSEvent.pressedMouseButtons & 1) == 0 {
+                finishOrbMove(snap: true)
+                return true
+            }
             let current = NSEvent.mouseLocation
             let dx = current.x - panelMoveStartMouse.x
             let dy = current.y - panelMoveStartMouse.y
             let newOrigin = CGPoint(x: panelMoveStartOrigin.x + dx, y: panelMoveStartOrigin.y + dy)
             let clamped = clampOriginToScreen(newOrigin)
             panel.setFrameOrigin(clamped)
-            onPositionChanged?(clamped)
             return true
 
         case .leftMouseUp:
             guard isPanelMovingOrb else { return false }
-            isPanelMovingOrb = false
-            viewModel.isDraggingOrb = false
-            snapToScreenEdgeIfClose()
+            finishOrbMove(snap: true)
             return true
 
         default:
@@ -104,11 +135,33 @@ final class OrbController {
         }
     }
 
+    private func finishOrbMove(snap: Bool) {
+        guard isPanelMovingOrb else { return }
+        isPanelMovingOrb = false
+        viewModel.isDraggingOrb = false
+        if snap {
+            snapToScreenEdgeIfClose()
+        } else {
+            let clamped = clampOriginToScreen(panel.frame.origin)
+            if clamped != panel.frame.origin {
+                panel.setFrameOrigin(clamped)
+            }
+            onPositionChanged?(clamped)
+        }
+    }
+
     func show() {
+        reclampToConnectedScreens(persistIfChanged: false)
         panel.orderFrontRegardless()
     }
 
     func hide() {
+        if isPanelMovingOrb {
+            finishOrbMove(snap: false)
+        }
+        if viewModel.isMoveModifierHeld {
+            viewModel.isMoveModifierHeld = false
+        }
         panel.orderOut(nil)
     }
 
@@ -144,12 +197,26 @@ final class OrbController {
         )
     }
 
-    /// Gently snaps the floating orb to left/right screen edges with a clean 12pt breathing margin when released nearby.
+    private func reclampToConnectedScreens(persistIfChanged: Bool) {
+        let current = panel.frame.origin
+        let clamped = clampOriginToScreen(current)
+        if abs(clamped.x - current.x) > 0.5 || abs(clamped.y - current.y) > 0.5 {
+            panel.setFrameOrigin(clamped)
+            if persistIfChanged {
+                onPositionChanged?(clamped)
+            }
+        }
+    }
+
+    /// Gently snaps the floating orb to left/right screen edges with a clean 12pt breathing margin when released nearby,
+    /// and persists the final resting origin once.
     private func snapToScreenEdgeIfClose() {
-        let origin = panel.frame.origin
+        let origin = clampOriginToScreen(panel.frame.origin)
         let center = CGPoint(x: origin.x + panelSize / 2, y: origin.y + panelSize / 2)
-        let screen = NSScreen.screens.first(where: { $0.frame.contains(center) }) ?? NSScreen.main
-        guard let visible = screen?.visibleFrame else { return }
+        guard let visible = (NSScreen.nearest(to: center) ?? NSScreen.main)?.visibleFrame else {
+            onPositionChanged?(origin)
+            return
+        }
 
         let margin: CGFloat = 12
         let snapThreshold: CGFloat = 34
@@ -161,38 +228,89 @@ final class OrbController {
             target.x = visible.maxX - panelSize - margin
         }
 
-        if target != origin {
+        if target != panel.frame.origin {
             NSAnimationContext.runAnimationGroup { ctx in
                 ctx.duration = 0.18
                 ctx.timingFunction = CAMediaTimingFunction(name: .easeOut)
                 panel.animator().setFrameOrigin(target)
             }
-            onPositionChanged?(target)
         }
+        onPositionChanged?(target)
     }
 
     private func clampOriginToScreen(_ origin: CGPoint) -> CGPoint {
-        let center = CGPoint(x: origin.x + panelSize / 2, y: origin.y + panelSize / 2)
-        let screen = NSScreen.screens.first(where: { $0.frame.contains(center) }) ?? NSScreen.main
-        guard let visible = screen?.visibleFrame else { return origin }
-        let x = min(max(origin.x, visible.minX), visible.maxX - panelSize)
-        let y = min(max(origin.y, visible.minY), visible.maxY - panelSize)
+        OrbController.clampOriginToScreen(origin, size: panelSize)
+    }
+
+    private static func clampOriginToScreen(_ origin: CGPoint, size: CGFloat) -> CGPoint {
+        let center = CGPoint(x: origin.x + size / 2, y: origin.y + size / 2)
+        guard let visible = (NSScreen.nearest(to: center) ?? NSScreen.main)?.visibleFrame else {
+            return origin
+        }
+        let maxX = max(visible.minX, visible.maxX - size)
+        let maxY = max(visible.minY, visible.maxY - size)
+        let x = min(max(origin.x, visible.minX), maxX)
+        let y = min(max(origin.y, visible.minY), maxY)
         return CGPoint(x: x, y: y)
+    }
+
+    private func updateMoveModifierState(_ held: Bool) {
+        guard isVisible else {
+            if viewModel.isMoveModifierHeld {
+                viewModel.isMoveModifierHeld = false
+            }
+            return
+        }
+        if viewModel.isMoveModifierHeld != held {
+            viewModel.isMoveModifierHeld = held
+        }
     }
 
     private func installModifierMonitors() {
         flagsMonitor = NSEvent.addGlobalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
             let held = event.modifierFlags.contains(.command) || event.modifierFlags.contains(.option)
             Task { @MainActor in
-                self?.viewModel.isMoveModifierHeld = held
+                self?.updateMoveModifierState(held)
             }
         }
         localFlagsMonitor = NSEvent.addLocalMonitorForEvents(matching: .flagsChanged) { [weak self] event in
             let held = event.modifierFlags.contains(.command) || event.modifierFlags.contains(.option)
             Task { @MainActor in
-                self?.viewModel.isMoveModifierHeld = held
+                self?.updateMoveModifierState(held)
             }
             return event
+        }
+    }
+
+    private func installSystemObservers() {
+        screenObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didChangeScreenParametersNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.reclampToConnectedScreens(persistIfChanged: true)
+            }
+        }
+
+        resignObserver = NotificationCenter.default.addObserver(
+            forName: NSApplication.didResignActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.finishOrbMove(snap: true)
+            }
+        }
+
+        spaceObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.activeSpaceDidChangeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in
+                self?.finishOrbMove(snap: true)
+            }
         }
     }
 
@@ -241,20 +359,18 @@ final class OrbController {
     }
 }
 
-/// Custom NSView inside the floating orb panel to handle zero-latency drag-wheel, click-toggle, and ⌘/⌥-move without stealing focus.
+/// Custom NSView inside the floating orb panel to handle zero-latency drag-wheel and click-toggle without stealing focus.
+/// Note: ⌘/⌥-drag moving is intercepted directly at NonActivatingPanel.sendEvent.
 private final class OrbInteractionView: NSView {
     var onHoverChanged: ((Bool) -> Void)?
-    var onMoveOrb: ((CGPoint) -> Void)?
     var onWheelDown: (() -> Void)?
     var onWheelDrag: ((CGPoint) -> Void)?
     var onWheelUp: ((Bool) -> Void)?
     var onBuildContextMenu: (() -> NSMenu?)?
 
     private var trackingArea: NSTrackingArea?
-    private var isMovingOrb = false
     private var isDraggingWheel = false
     private var dragStartMouse: CGPoint = .zero
-    private var dragStartWindowOrigin: CGPoint = .zero
     private var maxDragDistance: CGFloat = 0
     private var mouseDownTime: TimeInterval = 0
 
@@ -287,48 +403,28 @@ private final class OrbInteractionView: NSView {
     }
 
     override func mouseDown(with event: NSEvent) {
-        guard let window else { return }
-        let flags = event.modifierFlags
         dragStartMouse = NSEvent.mouseLocation
-        dragStartWindowOrigin = window.frame.origin
         maxDragDistance = 0
         mouseDownTime = Date().timeIntervalSinceReferenceDate
-
-        if flags.contains(.command) || flags.contains(.option) {
-            isMovingOrb = true
-            isDraggingWheel = false
-        } else {
-            isMovingOrb = false
-            isDraggingWheel = true
-            onWheelDown?()
-        }
+        isDraggingWheel = true
+        onWheelDown?()
     }
 
     override func mouseDragged(with event: NSEvent) {
+        guard isDraggingWheel else { return }
         let current = NSEvent.mouseLocation
         let dx = current.x - dragStartMouse.x
         let dy = current.y - dragStartMouse.y
         maxDragDistance = max(maxDragDistance, hypot(dx, dy))
-
-        if isMovingOrb {
-            let newOrigin = CGPoint(x: dragStartWindowOrigin.x + dx, y: dragStartWindowOrigin.y + dy)
-            onMoveOrb?(newOrigin)
-        } else if isDraggingWheel {
-            onWheelDrag?(current)
-        }
+        onWheelDrag?(current)
     }
 
     override func mouseUp(with event: NSEvent) {
-        if isMovingOrb {
-            isMovingOrb = false
-            return
-        }
-        if isDraggingWheel {
-            isDraggingWheel = false
-            let elapsed = Date().timeIntervalSinceReferenceDate - mouseDownTime
-            let isTap = (maxDragDistance < 10 && elapsed < 0.35)
-            onWheelUp?(isTap)
-        }
+        guard isDraggingWheel else { return }
+        isDraggingWheel = false
+        let elapsed = Date().timeIntervalSinceReferenceDate - mouseDownTime
+        let isTap = (maxDragDistance < 10 && elapsed < 0.35)
+        onWheelUp?(isTap)
     }
 
     override func rightMouseDown(with event: NSEvent) {

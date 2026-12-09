@@ -56,6 +56,99 @@ struct ExecutionRecord: Codable, Identifiable, Equatable, Sendable {
     var generatedResult: String
     /// Optional user quality feedback: 1 = 👍, -1 = 👎, nil = unrated
     var rating: Int?
+    /// Emotion escalation level (1 = normal, 2 = ×2, 3 = ×3 MAX)
+    var escalationLevel: Int
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case timestamp
+        case direction
+        case slotLabel
+        case slotIcon
+        case slotColorHex
+        case slotMode
+        case targetAppName
+        case windowTitle
+        case modelName
+        case durationMs
+        case succeeded
+        case errorMessage
+        case autoSend
+        case injectedToInput
+        case context
+        case signalPrompt
+        case generatedResult
+        case rating
+        case escalationLevel
+    }
+
+    init(
+        id: UUID,
+        timestamp: Date,
+        direction: WheelDirection,
+        slotLabel: String,
+        slotIcon: String,
+        slotColorHex: String,
+        slotMode: SlotMode,
+        targetAppName: String,
+        windowTitle: String?,
+        modelName: String?,
+        durationMs: Int,
+        succeeded: Bool,
+        errorMessage: String?,
+        autoSend: Bool,
+        injectedToInput: Bool,
+        context: ContextSnapshot,
+        signalPrompt: String,
+        generatedResult: String,
+        rating: Int? = nil,
+        escalationLevel: Int = 1
+    ) {
+        self.id = id
+        self.timestamp = timestamp
+        self.direction = direction
+        self.slotLabel = slotLabel
+        self.slotIcon = slotIcon
+        self.slotColorHex = slotColorHex
+        self.slotMode = slotMode
+        self.targetAppName = targetAppName
+        self.windowTitle = windowTitle
+        self.modelName = modelName
+        self.durationMs = durationMs
+        self.succeeded = succeeded
+        self.errorMessage = errorMessage
+        self.autoSend = autoSend
+        self.injectedToInput = injectedToInput
+        self.context = context
+        self.signalPrompt = signalPrompt
+        self.generatedResult = generatedResult
+        self.rating = rating
+        self.escalationLevel = escalationLevel
+    }
+
+    init(from decoder: Decoder) throws {
+        let container = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try container.decode(UUID.self, forKey: .id)
+        self.timestamp = try container.decode(Date.self, forKey: .timestamp)
+        self.direction = try container.decode(WheelDirection.self, forKey: .direction)
+        self.slotLabel = try container.decode(String.self, forKey: .slotLabel)
+        self.slotIcon = try container.decode(String.self, forKey: .slotIcon)
+        self.slotColorHex = try container.decode(String.self, forKey: .slotColorHex)
+        self.slotMode = try container.decode(SlotMode.self, forKey: .slotMode)
+        self.targetAppName = try container.decode(String.self, forKey: .targetAppName)
+        self.windowTitle = try container.decodeIfPresent(String.self, forKey: .windowTitle)
+        self.modelName = try container.decodeIfPresent(String.self, forKey: .modelName)
+        self.durationMs = try container.decode(Int.self, forKey: .durationMs)
+        self.succeeded = try container.decode(Bool.self, forKey: .succeeded)
+        self.errorMessage = try container.decodeIfPresent(String.self, forKey: .errorMessage)
+        self.autoSend = try container.decode(Bool.self, forKey: .autoSend)
+        self.injectedToInput = try container.decode(Bool.self, forKey: .injectedToInput)
+        self.context = try container.decode(ContextSnapshot.self, forKey: .context)
+        self.signalPrompt = try container.decode(String.self, forKey: .signalPrompt)
+        self.generatedResult = try container.decode(String.self, forKey: .generatedResult)
+        self.rating = try container.decodeIfPresent(Int.self, forKey: .rating)
+        self.escalationLevel = try container.decodeIfPresent(Int.self, forKey: .escalationLevel) ?? 1
+    }
 }
 
 struct ExecutionStatsSummary {

@@ -76,6 +76,15 @@ struct HotkeyRecorderView: View {
         .onDisappear {
             stopRecording()
         }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.willCloseNotification)) { _ in
+            stopRecording()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSWindow.didResignKeyNotification)) { _ in
+            stopRecording()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didResignActiveNotification)) { _ in
+            stopRecording()
+        }
     }
 
     private func apply(_ newBinding: HotkeyBinding) {
@@ -99,17 +108,37 @@ struct HotkeyRecorderView: View {
                 sawSoloCommandCode = nil
             }
 
-            if code == UInt16(kVK_Escape) && flags.isEmpty {
-                Task { @MainActor in
-                    stopRecording()
+            if code == UInt16(kVK_Escape) {
+                if flags.isEmpty {
+                    Task { @MainActor in
+                        stopRecording()
+                    }
+                } else {
+                    NSSound.beep()
                 }
                 return nil
             }
 
-            if (code == UInt16(kVK_Delete) || code == UInt16(kVK_ForwardDelete)) && flags.isEmpty {
-                Task { @MainActor in
-                    apply(.disabled)
+            if code == UInt16(kVK_Delete) || code == UInt16(kVK_ForwardDelete) {
+                if flags.isEmpty {
+                    Task { @MainActor in
+                        apply(.disabled)
+                    }
+                } else {
+                    NSSound.beep()
                 }
+                return nil
+            }
+
+            let reservedCommandKeys: Set<UInt16> = [
+                UInt16(kVK_ANSI_Q),
+                UInt16(kVK_ANSI_W),
+                UInt16(kVK_ANSI_H),
+                UInt16(kVK_ANSI_M),
+                UInt16(kVK_ANSI_Comma)
+            ]
+            if flags == .command && reservedCommandKeys.contains(code) {
+                NSSound.beep()
                 return nil
             }
 
