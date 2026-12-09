@@ -1,0 +1,26 @@
+# Swift & Xcode build artifacts
+.build/
+.swiftpm/
+*.xcodeproj
+*.xcworkspace
+xcuserdata/
+DerivedData/
+
+# Packaged app binaries & local signed outputs (publish via GitHub Releases instead)
+dist/
+*.app/
+*.dmg
+*.zip
+
+# macOS metadata
+.DS_Store
+._*
+.Spotlight-V100
+.Trashes
+
+# Local runtime secrets / logs (never commit!)
+config.json
+history.json
+history_screenshots/
+.env
+.env.*
